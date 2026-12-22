@@ -38,8 +38,7 @@ closeall/
 │       ├── SettingsView.swift, ShortcutRow.swift, Components.swift
 ├── Tests/LogicTests.swift          # Unit tests of the pure logic
 ├── Resources/                      # Info.plist, icon, Italian strings, plural rules
-├── project.yml                     # XcodeGen config
-└── SPEC.md                         # Technical specification
+└── project.yml                     # XcodeGen config
 ```
 
 ## Build & Run
