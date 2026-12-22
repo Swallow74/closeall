@@ -40,6 +40,42 @@ final class AppSettings: ObservableObject {
         didSet { UserDefaults.standard.set(autoFreeMemoryEnabled, forKey: AppConstants.UserDefaultsKeys.autoFreeMemory) }
     }
 
+    @Published var notificationsEnabled: Bool {
+        didSet { UserDefaults.standard.set(notificationsEnabled, forKey: AppConstants.UserDefaultsKeys.notifications) }
+    }
+
+    @Published var autoUpdateEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoUpdateEnabled, forKey: AppConstants.UserDefaultsKeys.autoUpdate) }
+    }
+
+    @Published var menuBarMetrics: Set<MenuBarMetric> {
+        didSet { UserDefaults.standard.set(menuBarMetrics.map(\.rawValue).sorted(), forKey: AppConstants.UserDefaultsKeys.menuBarMetrics) }
+    }
+
+    /// The monitor each menu bar value comes from.
+    static func monitorSetting(for metric: MenuBarMetric) -> ReferenceWritableKeyPath<AppSettings, Bool> {
+        switch metric {
+        case .cpu: return \.cpuMonitoringEnabled
+        case .gpu: return \.gpuMonitoringEnabled
+        case .memory: return \.memoryPressureMonitoringEnabled
+        case .disk: return \.diskSpaceMonitoringEnabled
+        }
+    }
+
+    func isShownInMenuBar(_ metric: MenuBarMetric) -> Bool {
+        menuBarMetrics.contains(metric) && self[keyPath: Self.monitorSetting(for: metric)]
+    }
+
+    /// Showing a value turns its monitor on: without it there is nothing to show.
+    func setShownInMenuBar(_ metric: MenuBarMetric, _ shown: Bool) {
+        if shown {
+            self[keyPath: Self.monitorSetting(for: metric)] = true
+            menuBarMetrics.insert(metric)
+        } else {
+            menuBarMetrics.remove(metric)
+        }
+    }
+
     var memoryPressureThreshold: Double {
         UserDefaults.standard.double(forKey: AppConstants.UserDefaultsKeys.memoryPressureThreshold)
     }
@@ -64,6 +100,8 @@ final class AppSettings: ObservableObject {
             AppConstants.UserDefaultsKeys.cpuMonitoring: false,
             AppConstants.UserDefaultsKeys.gpuMonitoring: false,
             AppConstants.UserDefaultsKeys.autoFreeMemory: false,
+            AppConstants.UserDefaultsKeys.notifications: true,
+            AppConstants.UserDefaultsKeys.autoUpdate: true,
         ])
         
         keyboardShortcutsEnabled = UserDefaults.standard.bool(forKey: AppConstants.UserDefaultsKeys.keyboardShortcuts)
@@ -76,12 +114,14 @@ final class AppSettings: ObservableObject {
         gpuMonitoringEnabled = UserDefaults.standard.bool(forKey: AppConstants.UserDefaultsKeys.gpuMonitoring)
         autoFreeMemoryEnabled = UserDefaults.standard.bool(forKey: AppConstants.UserDefaultsKeys.autoFreeMemory)
 
-        Publishers.CombineLatest3(
-            $keyboardShortcutsEnabled,
-            $requireQuitConfirmation,
-            $hideMenuBarIcon
-        )
+        notificationsEnabled = UserDefaults.standard.bool(forKey: AppConstants.UserDefaultsKeys.notifications)
+        autoUpdateEnabled = UserDefaults.standard.bool(forKey: AppConstants.UserDefaultsKeys.autoUpdate)
+        menuBarMetrics = Set((UserDefaults.standard.stringArray(forKey: AppConstants.UserDefaultsKeys.menuBarMetrics) ?? []).compactMap(MenuBarMetric.init))
+
+        // receive(on:) matters: @Published fires before the new value is stored, observers would read the old one.
+        Publishers.CombineLatest3($keyboardShortcutsEnabled, $hideMenuBarIcon, $menuBarMetrics)
         .dropFirst()
+        .receive(on: DispatchQueue.main)
         .sink { _, _, _ in
             NotificationCenter.default.post(name: .settingsChanged, object: nil)
         }
@@ -110,6 +150,25 @@ final class AppSettings: ObservableObject {
         sync(\.cpuMonitoringEnabled, K.cpuMonitoring)
         sync(\.gpuMonitoringEnabled, K.gpuMonitoring)
         sync(\.autoFreeMemoryEnabled, K.autoFreeMemory)
+        sync(\.notificationsEnabled, K.notifications)
+        sync(\.autoUpdateEnabled, K.autoUpdate)
+    }
+}
+
+/// Usage percentages that can be shown next to the menu bar icon, in display order.
+enum MenuBarMetric: String, CaseIterable, Identifiable {
+    case cpu, gpu, memory, disk
+
+    var id: String { rawValue }
+
+    /// Short label, needed to tell the numbers apart.
+    var label: String {
+        switch self {
+        case .cpu: return "CPU"
+        case .gpu: return "GPU"
+        case .memory: return "RAM"
+        case .disk: return "SSD"
+        }
     }
 }
 

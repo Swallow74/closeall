@@ -30,10 +30,14 @@ APP="$OUT/CloseAll.app"
 IDENTITY=$(security find-identity -v -p codesigning \
     | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)"/\1/')
 [ -n "$IDENTITY" ] || { echo "No Developer ID Application certificate in the keychain."; exit 1; }
+echo "==> Tests"
+xcodegen generate --spec project.yml >/dev/null
+xcodebuild -project CloseAll.xcodeproj -scheme CloseAllTests -destination 'platform=macOS,arch=arm64' \
+    -derivedDataPath build/dd test 2>&1 | grep -q "TEST SUCCEEDED" || { echo "Tests failed"; exit 1; }
+
 echo "==> Signing as: $IDENTITY"
 
 rm -rf "$OUT" && mkdir -p "$OUT"
-xcodegen generate --spec project.yml >/dev/null
 # Release config: the post-build "copy to /Applications" runs only for Debug.
 xcodebuild -project CloseAll.xcodeproj -scheme CloseAll -configuration Release \
     -destination 'platform=macOS,arch=arm64' -derivedDataPath build/dd clean build >/dev/null

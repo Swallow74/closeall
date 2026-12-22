@@ -1,7 +1,8 @@
 import Foundation
 import AppKit
 
-struct AppInfo: Identifiable, Hashable {
+struct AppInfo: Identifiable, Equatable {
+    /// Includes the PID: two instances of one app are two rows.
     let id: String
     let name: String
     let bundleIdentifier: String
@@ -12,21 +13,17 @@ struct AppInfo: Identifiable, Hashable {
     let bundleURL: URL?
 
     init(from runningApp: NSRunningApplication) {
-        self.pid = runningApp.processIdentifier
-        self.id = runningApp.bundleIdentifier ?? "pid-\(runningApp.processIdentifier)"
-        self.name = runningApp.localizedName ?? "Unknown"
-        self.bundleIdentifier = runningApp.bundleIdentifier ?? ""
-        self.icon = runningApp.icon ?? NSWorkspace.shared.icon(forFile: runningApp.bundleURL?.path ?? "")
-        self.isActive = runningApp.isActive
-        self.isHidden = runningApp.isHidden
-        self.bundleURL = runningApp.bundleURL
-    }
-
-    func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
+        pid = runningApp.processIdentifier
+        bundleIdentifier = runningApp.bundleIdentifier ?? ""
+        id = "\(bundleIdentifier)#\(pid)"
+        name = runningApp.localizedName ?? runningApp.bundleURL?.deletingPathExtension().lastPathComponent ?? "PID \(pid)"
+        icon = runningApp.icon ?? NSWorkspace.shared.icon(forFile: runningApp.bundleURL?.path ?? "")
+        isActive = runningApp.isActive
+        isHidden = runningApp.isHidden
+        bundleURL = runningApp.bundleURL
     }
 
     static func == (lhs: AppInfo, rhs: AppInfo) -> Bool {
-        lhs.id == rhs.id && lhs.pid == rhs.pid
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.isActive == rhs.isActive && lhs.isHidden == rhs.isHidden
     }
 }

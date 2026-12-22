@@ -20,6 +20,8 @@ enum LoginItemsManager {
             } catch {
                 NSLog("CloseAll: login item error: \(error.localizedDescription)")
             }
+            // The user turned it off in System Settings: only they can turn it back on there.
+            if registered && SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
             let actual = isRegistered
             UserDefaults.standard.set(actual, forKey: AppConstants.UserDefaultsKeys.launchAtLogin)
             return actual

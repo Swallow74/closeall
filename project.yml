@@ -9,8 +9,8 @@ options:
 settings:
   base:
     PRODUCT_NAME: CloseAll
-    MARKETING_VERSION: "1.11.1"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.12.0"
+    CURRENT_PROJECT_VERSION: "11200"
     SWIFT_VERSION: "5.9"
     MACOSX_DEPLOYMENT_TARGET: "12.0"
     CODE_SIGN_IDENTITY: "-"
@@ -34,7 +34,6 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: Resources/Info.plist
-        INFOPLIST_KEY_CFBundleIconFile: AppIcon.icns
         PRODUCT_BUNDLE_IDENTIFIER: com.closeall.app2
         LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
         ENABLE_HARDENED_RUNTIME: NO
@@ -62,7 +61,27 @@ targets:
           fi
         runOnlyForDebugBuilds: true
 
+  CloseAllTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests
+      - path: Sources
+        excludes:
+          - main.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_NAME: CloseAllTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.closeall.tests
+
 schemes:
+  CloseAllTests:
+    build:
+      targets:
+        CloseAllTests: [test]
+    test:
+      targets: [CloseAllTests]
   CloseAll:
     build:
       targets:

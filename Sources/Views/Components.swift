@@ -8,9 +8,7 @@ enum Format {
     }
 }
 
-enum Level {
-    case normal, warning, critical
-
+extension Level {
     var color: Color {
         switch self {
         case .normal: return .secondary
@@ -132,8 +130,4 @@ enum Confirm {
         alert.alertStyle = destructive ? .warning : .informational
         return alert.runModal() == .alertFirstButtonReturn
     }
-}
-
-extension Notification.Name {
-    static let popoverWillShow = Notification.Name("CloseAllPopoverWillShow")
 }

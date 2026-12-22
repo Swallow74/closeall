@@ -11,11 +11,15 @@ final class ProcessManager: ObservableObject {
     @Published var autoQuitProtectedBundleIdentifiers: Set<String> = []
     @Published var selectedAppIds: Set<String> = []
     @Published private(set) var failedApps: [AppInfo] = []
+    @Published private(set) var lastClosedPaths: [String] {
+        didSet { UserDefaults.standard.set(lastClosedPaths, forKey: AppConstants.UserDefaultsKeys.lastClosed) }
+    }
 
     private var workspaceObservers: [NSObjectProtocol] = []
     private var refreshWorkItem: DispatchWorkItem?
 
     private init() {
+        lastClosedPaths = UserDefaults.standard.stringArray(forKey: AppConstants.UserDefaultsKeys.lastClosed) ?? []
         loadIgnoredApps()
         loadAutoQuitProtected()
         refreshRunningApps()
@@ -38,6 +42,12 @@ final class ProcessManager: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             self?.debounceRefresh()
+        }
+
+        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.debounceRefresh()
+            })
         }
 
         let terminateObserver = center.addObserver(
@@ -92,10 +102,6 @@ final class ProcessManager: ObservableObject {
         runningApps.filter { selectedAppIds.contains($0.id) }
     }
 
-    var allSelected: Bool {
-        !runningApps.isEmpty && selectedAppIds.count == runningApps.count
-    }
-
     func toggleSelection(_ appId: String) {
         if selectedAppIds.contains(appId) {
             selectedAppIds.remove(appId)
@@ -104,8 +110,8 @@ final class ProcessManager: ObservableObject {
         }
     }
 
-    func selectAll() {
-        selectedAppIds = Set(runningApps.map { $0.id })
+    func select(_ ids: [String]) {
+        selectedAppIds.formUnion(ids)
     }
 
     func deselectAll() {
@@ -122,8 +128,8 @@ final class ProcessManager: ObservableObject {
         quit([appInfo], force: force)
     }
 
-    func quitAllApps(force: Bool = false) {
-        quit(runningApps, force: force)
+    func quitAllApps(except kept: pid_t? = nil) {
+        quit(runningApps.filter { $0.pid != kept }, force: false)
     }
 
     func retryFailedWithForce() {
@@ -137,9 +143,11 @@ final class ProcessManager: ObservableObject {
     }
 
     /// Non-blocking: asks all apps to quit at once, then polls until they are gone or time runs out.
-    private func quit(_ infos: [AppInfo], force: Bool) {
+    /// `completion` gets the apps that really quit.
+    func quit(_ infos: [AppInfo], force: Bool, completion: (([AppInfo]) -> Void)? = nil) {
         let targets: [(AppInfo, NSRunningApplication)] = infos.compactMap { info in
-            guard let app = NSRunningApplication(processIdentifier: info.pid), !app.isTerminated else { return nil }
+            guard let app = NSRunningApplication(processIdentifier: info.pid), !app.isTerminated,
+                  app.bundleIdentifier ?? "" == info.bundleIdentifier else { return nil }
             return (info, app)
         }
         guard !targets.isEmpty else { return }
@@ -152,18 +160,51 @@ final class ProcessManager: ObservableObject {
 
         let deadline = Date().addingTimeInterval(force ? 3 : AppConstants.quitTimeout)
         func poll() {
-            let pending = targets.filter { !$0.1.isTerminated }
+            let pending = targets.filter { !$0.1.isTerminated }.map(\.0)
             if pending.isEmpty || Date() >= deadline {
                 for (info, _) in targets { quittingAppIds.remove(info.id) }
-                for (info, _) in pending where !failedApps.contains(where: { $0.id == info.id }) {
+                for info in pending where !failedApps.contains(where: { $0.id == info.id }) {
                     failedApps.append(info)
                 }
+                let closed = targets.map(\.0).filter { t in !pending.contains { $0.id == t.id } }
+                rememberClosed(closed)
+                if !pending.isEmpty && !ProcessMonitor.shared.isActive {
+                    Notifier.post(id: "quit-failed", title: L.plural(L.failedToQuit, pending.count),
+                                  body: pending.map(\.name).joined(separator: ", "), cooldown: 0)
+                }
                 refreshRunningApps()
+                completion?(closed)
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: poll)
         }
         poll()
+    }
+
+    // MARK: - Reopen
+
+    private func rememberClosed(_ apps: [AppInfo]) {
+        let paths = apps.compactMap { $0.bundleURL?.path }
+        guard !paths.isEmpty else { return }
+        var seen = Set<String>()
+        lastClosedPaths = paths.filter { seen.insert($0).inserted }
+    }
+
+    /// Reopens, in the background, the apps closed by the last quit.
+    func reopenLastClosed() {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        for path in lastClosedPaths where FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: config)
+        }
+        lastClosedPaths = []
+    }
+
+    // MARK: - Processes
+
+    func terminateProcess(_ proc: ProcSnapshot, force: Bool) {
+        if !ProcessScanner.signal(proc, force ? SIGKILL : SIGTERM) { NSSound.beep() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { ProcessMonitor.shared.refresh() }
     }
 
     // MARK: - Per-app actions
@@ -175,7 +216,6 @@ final class ProcessManager: ObservableObject {
     func toggleHidden(_ appInfo: AppInfo) {
         guard let app = NSRunningApplication(processIdentifier: appInfo.pid) else { return }
         if app.isHidden { app.unhide() } else { app.hide() }
-        refreshRunningApps()
     }
 
     func revealInFinder(_ appInfo: AppInfo) {

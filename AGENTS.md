@@ -3,7 +3,8 @@
 ## Build & Run
 - **Generate project**: `xcodegen generate --spec project.yml` (always run before building)
 - **Build**: `xcodebuild -project CloseAll.xcodeproj -scheme CloseAll -destination 'platform=macOS,arch=arm64' build`
-- **Xcode only**: no CLI test/lint/run commands exist — use Xcode or `open` the built `.app`
+- **Test**: `xcodebuild -project CloseAll.xcodeproj -scheme CloseAllTests -destination 'platform=macOS,arch=arm64' -derivedDataPath build/dd test` (pure logic; sources compiled into the bundle, app not launched). `release.sh` runs them.
+- **UI test safely**: build with `PRODUCT_BUNDLE_IDENTIFIER=com.closeall.uitest PRODUCT_NAME=CloseAllUITest`: separate defaults. Set `CloseAllKeyboardShortcutsEnabled` false there, never press Quit All.
 - **Deployment target**: macOS 12.0+, arm64 only, Swift 5.9
 
 ## Architecture
@@ -16,8 +17,13 @@
   - `StatusBarController.swift` — status bar button, popover lifecycle, right-click context menu
   - `PopoverContentView.swift` — main UI: app list, settings toggles, footer actions
   - `AppSettings.swift` — UserDefaults-backed settings (keyboard shortcuts, confirmation, hide icon)
+  - `HotKeys.swift` — configurable shortcuts (`HotKeyAction`, `HotKeyCenter`); hotkeys are suspended while recording
+  - `Monitors/SystemMonitor.swift` — base of the 5 monitors: setting, timer, `AlertGate` debounce. New monitor = subclass with `refresh/reset/alertText`
+  - `UpdateChecker.swift` — same system as TranslateIt/File Explorer: hourly timer, once a day, alert; the update must satisfy the running copy's designated requirement (ad-hoc builds only get the download page). `CAUpdateURL` in Info.plist overrides the endpoint for tests
+  - `Notifier.swift` — only place that posts notifications
+  - `ListController.swift` — keyboard navigation, frozen row order under the pointer, `PopoverState`
   - `KeyboardShortcutManager.swift` — global hotkeys via Carbon `RegisterEventHotKey` (no Accessibility permission)
-  - `ProcessScanner.swift` — libproc scan of all processes (resident memory, CPU time, parent); no `task_for_pid`
+  - `ProcessScanner.swift` — libproc scan (footprint, CPU time), `ProcessTable` assigns processes to apps by parent PID, then by responsible PID (WebKit/XPC helpers); no `task_for_pid`
   - `LoginItemsManager.swift` — launch at login via `SMAppService` (macOS 13+), fallback opens Login Items pane
   - `Views/SettingsView.swift`, `Views/Components.swift` — settings page, shared chips/badges/tooltips
   - `AppConstants.swift` — all string keys, dimensions, UserDefaults keys, key combos
@@ -29,13 +35,11 @@
 - `CloseAllIgnoredApps` — persisted array of bundle identifiers (Finder always included)
 
 ## Keyboard Shortcuts
-- `^⌥⌘Q` — Quit All Apps (global, registered via NSEvent global monitor)
-- `^⌥⌘M` — Minimize All Apps (global)
-- Handled by `KeyboardShortcutManager` in `AppDelegate` (key codes: Q = 0x0C, M = 0x2E); disabled when settings toggle is off
+- Defaults `^⌥⌘Q` quit all, `^⌥⌘M` minimize all, none for open; stored in `CloseAllHotKey.<action>` as `keyCode:modifiers`, empty = cleared
 - Re-launching the app (Spotlight/Finder) opens the popover: way back in when the icon is hidden
 
 ## Right-Click Context Menu
-- Status bar button right-click shows: Minimize All / Quit All / Settings (opens popover)
+- Rebuilt at each opening (`buildContextMenu`): open, minimize, quit all, quit all except front, reopen last closed, settings, updates
 
 ## Release
 **Regola: a ogni sessione che modifica il codice dell'app, pubblica sempre una nuova release** (bump versione + `Tools/release.sh`): è l'unico modo in cui le app degli utenti si aggiornano (updater in-app legge la release GitHub). Commit sul repo non basta.
@@ -58,7 +62,11 @@
 - Minimize uses `NSRunningApplication.hide()` (not AppleScript)
 - Quit is non-blocking: `terminate()` on all targets, poll `isTerminated` on main; apps that don't quit within 5s land in `ProcessManager.failedApps` (banner with Force Quit). Never block main with a semaphore: termination notifications arrive on main
 - Settings live in `AppSettings` (observes `UserDefaults.didChangeNotification`); views bind to it, not `@AppStorage`, for monitor toggles
-- Per-process data scans only while the popover is open (`MemoryPressureManager.setDetailedScan`)
+- Per-process data scans only while the popover is open (`ProcessMonitor.setActive`)
+- `@Published` fires in willSet: a sink that re-reads the property gets the OLD value; use the emitted one or `receive(on:)`
+- The popover's SwiftUI view is mounted at first opening: pass data through `PopoverState`, not notifications
+- Plurals: `L.plural` + `Localizable.stringsdict` (both languages)
+- `INFOPLIST_KEY_*` settings are ignored (Info.plist is a real file): put keys in `Resources/Info.plist`
 - Verify without touching /Applications: `xcodebuild ... -configuration Release -derivedDataPath <tmp>` (post-build copy runs only for Debug)
 - All LSP "cannot find X" errors are false positives — single target, no modules. Trust `xcodebuild` output only
 - Popover is 340×540pt

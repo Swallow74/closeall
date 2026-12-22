@@ -21,6 +21,7 @@ struct AppRowView: View {
     let memoryUsage: UInt64?
     let hasChildren: Bool
     let isExpanded: Bool
+    let isHighlighted: Bool
     let onToggleExpand: () -> Void
     let actions: AppRowActions
 
@@ -115,15 +116,23 @@ struct AppRowView: View {
             RoundedRectangle(cornerRadius: AppConstants.cornerRadius)
                 .fill(rowBackground)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppConstants.cornerRadius)
+                .stroke(Color.accentColor.opacity(isHighlighted ? 0.8 : 0), lineWidth: 1.5)
+        )
         .contentShape(Rectangle())
         .onTapGesture(perform: actions.toggleSelect)
         .onHover { isHovering = $0 }
         .contextMenu { menuItems; Divider(); Button(L.quit) { actions.quit(false) }; Button(L.forceQuit) { actions.quit(true) } }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(app.name)
-        .accessibilityValue(isSelected ? L.selectedLabel : "")
+        .accessibilityValue(accessibilityValue)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { actions.toggleSelect() }
+        .accessibilityAction(named: Text(L.quit)) { actions.quit(false) }
+        .accessibilityAction(named: Text(L.forceQuit)) { actions.quit(true) }
+        .accessibilityAction(named: Text(L.showApp)) { actions.activate() }
+        .accessibilityAction(named: Text(isExpanded ? L.collapseProcesses : L.expandProcesses)) { if hasChildren { onToggleExpand() } }
     }
 
     @ViewBuilder
@@ -134,6 +143,15 @@ struct AppRowView: View {
         Divider()
         Button(isProtected ? L.unprotectFromAutoQuit : L.protectFromAutoQuit) { actions.toggleProtect() }
         Button(isIgnored ? L.unignoreApp : L.ignoreApp) { actions.toggleIgnore() }
+    }
+
+    private var accessibilityValue: String {
+        var parts: [String] = []
+        if isSelected { parts.append(L.selectedLabel) }
+        if let mem = memoryUsage, mem > 0 { parts.append("\(L.sortMemory) \(Format.memory(mem))") }
+        if let cpu = cpuPercent { parts.append(String(format: "CPU %.0f%%", cpu)) }
+        if isProtected { parts.append(L.protectedLabel) }
+        return parts.joined(separator: ", ")
     }
 
     private var rowBackground: Color {
@@ -156,10 +174,9 @@ struct AppRowView: View {
 }
 
 struct ProcessRowView: View {
-    let name: String
-    let memory: UInt64
-    let pid: Int32
+    let proc: ProcSnapshot
     let indent: Bool
+    let onTerminate: (_ force: Bool) -> Void
 
     @State private var isHovering = false
 
@@ -170,20 +187,20 @@ struct ProcessRowView: View {
                 .foregroundColor(.secondary)
                 .frame(width: 24)
 
-            Text(name)
+            Text(proc.name)
                 .font(.system(size: 12))
                 .foregroundColor(Color.primary.opacity(0.85))
                 .lineLimit(1)
-                .truncationMode(.tail)
+                .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if isHovering {
                 HStack(spacing: 0) {
-                    IconButton(systemName: "xmark.circle", label: L.terminate, size: 13) { kill(pid, SIGTERM) }
-                    IconButton(systemName: "bolt.circle.fill", label: L.forceKill, color: .orange, size: 13) { kill(pid, SIGKILL) }
+                    IconButton(systemName: "xmark.circle", label: L.terminate, size: 13) { onTerminate(false) }
+                    IconButton(systemName: "bolt.circle.fill", label: L.forceKill, color: .orange, size: 13) { onTerminate(true) }
                 }
             } else {
-                Badge(text: memory == 0 ? "?" : Format.memory(memory))
+                Badge(text: Format.memory(proc.memory))
             }
         }
         .padding(.horizontal, 8)
@@ -192,7 +209,14 @@ struct ProcessRowView: View {
         .background(RoundedRectangle(cornerRadius: AppConstants.cornerRadius).fill(isHovering ? Color.primary.opacity(0.07) : .clear))
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(name), \(Format.memory(memory))")
+        .tooltip("\(proc.name) · PID \(proc.pid)")
+        .contextMenu {
+            Button(L.terminate) { onTerminate(false) }
+            Button(L.forceKill) { onTerminate(true) }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(proc.name), \(Format.memory(proc.memory))")
+        .accessibilityAction(named: Text(L.terminate)) { onTerminate(false) }
+        .accessibilityAction(named: Text(L.forceKill)) { onTerminate(true) }
     }
 }

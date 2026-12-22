@@ -10,31 +10,45 @@ struct PopoverContentView: View {
     @ObservedObject private var cpuManager = CPUManager.shared
     @ObservedObject private var gpuManager = GPUManager.shared
     @ObservedObject private var updateChecker = UpdateChecker.shared
+    @ObservedObject private var processMonitor = ProcessMonitor.shared
+    @ObservedObject private var state = PopoverState.shared
+    @StateObject private var list = ListController()
+    @AppStorage(AppConstants.UserDefaultsKeys.sortOrder) private var sortOrder = SortOrder.memory
     var onDismiss: () -> Void = {}
 
     @State private var searchText = ""
-    @State private var showSettings = false
     @State private var expandedApps: Set<String> = []
     @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            if showSettings {
-                SettingsView(processManager: processManager, onBack: { showSettings = false })
+            if state.showSettings {
+                SettingsView(processManager: processManager, onBack: { state.showSettings = false })
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
                 mainView
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: showSettings)
+        .animation(.easeInOut(duration: 0.18), value: state.showSettings)
         .frame(width: AppConstants.popoverWidth, height: AppConstants.popoverHeight)
-        .background(Color(NSColor.windowBackgroundColor))
-        .onReceive(NotificationCenter.default.publisher(for: .popoverWillShow)) { note in
-            searchText = ""
-            showSettings = (note.userInfo?["settings"] as? Bool) ?? false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { searchFocused = !showSettings }
+        .onAppear {
+            prepareForOpening()
+            list.onToggle = { processManager.toggleSelection($0) }
+            list.onQuit = { id in
+                if let app = processManager.runningApps.first(where: { $0.id == id }) { processManager.quitApp(app) }
+            }
         }
+        .onChange(of: searchText) { _ in list.highlighted = nil }
+        .onChange(of: state.openCount) { _ in prepareForOpening() }
+    }
+
+    private func prepareForOpening() {
+        searchText = ""
+        list.highlighted = nil
+        list.isPointerInside = false
+        searchFocused = false   // still true from last time: setting it to true again would do nothing
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { searchFocused = !state.showSettings }
     }
 
     // MARK: - Main
@@ -73,7 +87,7 @@ struct PopoverContentView: View {
                     icon: "externaldrive.badge.exclamationmark",
                     level: diskManager.isCritical ? .critical : .warning,
                     text: String(format: L.diskWarningMessage, diskManager.freeGB,
-                                 (1 - diskManager.freePercentage) * 100, diskManager.totalGB)
+                                 diskManager.freePercentage * 100, diskManager.totalGB)
                 )
             }
             if settings.cpuMonitoringEnabled && cpuManager.isWarningActive {
@@ -93,8 +107,8 @@ struct PopoverContentView: View {
             if !processManager.failedApps.isEmpty {
                 failureBanner
             }
-            if updateChecker.updateAvailable {
-                updateBanner
+            if let release = updateChecker.available {
+                updateBanner(release)
             }
         }
     }
@@ -129,7 +143,7 @@ struct PopoverContentView: View {
                 .foregroundColor(.orange)
                 .font(.system(size: 13))
             VStack(alignment: .leading, spacing: 0) {
-                Text(String(format: L.failedToQuit, processManager.failedApps.count))
+                Text(L.plural(L.failedToQuit, processManager.failedApps.count))
                     .font(.system(size: 11, weight: .semibold))
                 Text(names)
                     .font(.system(size: 10))
@@ -139,7 +153,7 @@ struct PopoverContentView: View {
             }
             Spacer()
             Button(L.forceQuit) {
-                if Confirm.ask(title: L.forceQuit, message: String(format: L.forceQuitFailedMessage, names), button: L.forceQuit) {
+                confirmOutside(title: L.forceQuit, message: String(format: L.forceQuitMessage, names), button: L.forceQuit) {
                     processManager.retryFailedWithForce()
                 }
             }
@@ -151,21 +165,21 @@ struct PopoverContentView: View {
         .background(Color.orange.opacity(0.14))
     }
 
-    private var updateBanner: some View {
+    private func updateBanner(_ release: UpdateChecker.Release) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.system(size: 12))
                 .foregroundColor(.accentColor)
-            Text(String(format: L.updateAvailable, updateChecker.latestVersion))
+            Text(String(format: L.updateAvailable, release.version))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.accentColor)
             Spacer()
-            Button(updateChecker.installing ? L.installing : (updateChecker.canInstall ? L.installAndRestart : L.download)) {
-                if updateChecker.canInstall {
-                    updateChecker.install()
-                } else if let url = URL(string: updateChecker.downloadURL) {
-                    NSWorkspace.shared.open(url)
-                }
+            Button(L.releaseNotes) { updateChecker.openReleasePage() }
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+            Button(updateChecker.installLabel) {
+                updateChecker.installOrOpen()
             }
             .controlSize(.small)
             .disabled(updateChecker.installing)
@@ -182,7 +196,7 @@ struct PopoverContentView: View {
             HStack(spacing: 5) {
                 metricChips
                 Spacer(minLength: 0)
-                IconButton(systemName: "gearshape", label: L.settings, size: 14) { showSettings = true }
+                IconButton(systemName: "gearshape", label: L.settings, size: 14) { state.showSettings = true }
                     .keyboardShortcut(",", modifiers: .command)
             }
 
@@ -194,7 +208,8 @@ struct PopoverContentView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .focused($searchFocused)
-                    .onExitCommand { searchText = "" }
+                    .onExitCommand { if searchText.isEmpty { onDismiss() } else { searchText = "" } }
+                    .tooltip(L.keyboardHint)
                 if !searchText.isEmpty {
                     Button(action: { searchText = "" }) {
                         Image(systemName: "xmark.circle.fill")
@@ -212,21 +227,37 @@ struct PopoverContentView: View {
 
             HStack {
                 Text(summaryText)
+                    .lineLimit(1)
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
                 Spacer()
+                Menu {
+                    Picker(L.sortBy, selection: $sortOrder) {
+                        ForEach(availableSorts, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Text(effectiveSort.title).font(.system(size: 10))
+                }
+                .menuStyle(.borderlessButton)
+                .foregroundColor(.secondary)
+                .fixedSize()
+                .tooltip(L.sortBy)
+                .accessibilityLabel("\(L.sortBy): \(effectiveSort.title)")
                 Button(action: {
-                    if processManager.allSelected { processManager.deselectAll() } else { processManager.selectAll() }
+                    if allVisibleSelected { processManager.deselectAll() } else { processManager.select(visibleApps.map(\.id)) }
                 }) {
                     HStack(spacing: 4) {
-                        Image(systemName: processManager.allSelected ? "checkmark.circle.fill" : "circle")
-                        Text(processManager.allSelected ? L.deselectAll : L.selectAll)
+                        Image(systemName: allVisibleSelected ? "checkmark.circle.fill" : "circle")
+                        Text(allVisibleSelected ? L.deselectAll : L.selectAll)
                     }
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
-                .disabled(processManager.runningApps.isEmpty)
+                .disabled(visibleApps.isEmpty)
             }
         }
         .padding(.horizontal, AppConstants.headerPaddingH)
@@ -235,9 +266,14 @@ struct PopoverContentView: View {
     }
 
     private var summaryText: String {
-        let n = filteredApps.count
         let sel = processManager.selectedAppIds.count
-        return sel > 0 ? "\(n) \(L.appsLabel) · \(sel) \(L.selectedLabel)" : "\(n) \(L.appsLabel)"
+        let apps = L.plural(L.appsCount, visibleApps.count)
+        return sel > 0 ? "\(apps) · \(L.plural(L.selectedCount, sel))" : apps
+    }
+
+    private var allVisibleSelected: Bool {
+        let ids = visibleApps.map(\.id)
+        return !ids.isEmpty && processManager.selectedAppIds.isSuperset(of: ids)
     }
 
     @ViewBuilder
@@ -257,10 +293,10 @@ struct PopoverContentView: View {
         }
         if settings.memoryPressureMonitoringEnabled {
             MetricChip(icon: Image(systemName: "memorychip"),
-                       text: String(format: "%.0f%%", memoryManager.freeMemoryPercentage * 100),
+                       text: String(format: "%.0f%%", (1 - memoryManager.freeMemoryPercentage) * 100),
                        level: memoryManager.isCritical ? .critical : memoryManager.isWarningActive ? .warning : .normal,
-                       help: String(format: L.memoryDetail, memoryManager.freeMemoryPercentage * 100,
-                                    memoryManager.freeMemoryGB, memoryManager.totalMemoryGB, memoryManager.usedMemoryGB))
+                       help: String(format: L.memoryDetail, (1 - memoryManager.freeMemoryPercentage) * 100,
+                                    memoryManager.usedMemoryGB, memoryManager.freeMemoryGB, memoryManager.totalMemoryGB))
         }
         if settings.diskSpaceMonitoringEnabled && diskManager.totalGB > 0 {
             MetricChip(icon: Image(systemName: "externaldrive"),
@@ -278,119 +314,137 @@ struct PopoverContentView: View {
 
     // MARK: - List
 
-    private struct ProcEntry: Identifiable {
-        let pid: pid_t
-        let name: String
-        let memory: UInt64
-        var id: pid_t { pid }
+    private var query: String { searchText.trimmingCharacters(in: .whitespaces) }
+
+    private func matches(_ name: String) -> Bool {
+        query.isEmpty || name.localizedCaseInsensitiveContains(query)
     }
 
-    private struct AppEntry: Identifiable {
-        let app: AppInfo
-        let memory: UInt64
-        let children: [ProcEntry]
-        var id: String { app.id }
+    private func helpers(of app: AppInfo) -> [ProcSnapshot] {
+        processMonitor.reading.table.processes(ofApp: app.pid).filter { $0.pid != app.pid }
     }
 
-    private var filteredApps: [AppInfo] {
-        let q = searchText.trimmingCharacters(in: .whitespaces)
-        return q.isEmpty ? processManager.runningApps : processManager.runningApps.filter { $0.name.localizedCaseInsensitiveContains(q) }
-    }
-
-    private func buildEntries() -> (apps: [AppEntry], orphans: [ProcEntry]) {
-        let q = searchText.trimmingCharacters(in: .whitespaces)
-        let useMemory = settings.memoryPressureMonitoringEnabled
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-
-        var childrenByParent: [pid_t: [pid_t]] = [:]
-        if useMemory {
-            for (pid, ppid) in memoryManager.processParentPID where pid > 0 {
-                childrenByParent[ppid, default: []].append(pid)
+    private var availableSorts: [SortOrder] {
+        SortOrder.allCases.filter {
+            switch $0 {
+            case .memory: return settings.memoryPressureMonitoringEnabled
+            case .cpu: return settings.cpuMonitoringEnabled
+            case .name: return true
             }
         }
+    }
 
-        var claimed = Set<pid_t>()
-        var apps: [AppEntry] = []
-        for app in processManager.runningApps {
-            claimed.insert(app.pid)
-            let kids: [ProcEntry] = (childrenByParent[app.pid] ?? []).compactMap { pid in
-                guard pid != ownPID, let name = memoryManager.processNames[pid], !name.isEmpty else { return nil }
-                claimed.insert(pid)
-                return ProcEntry(pid: pid, name: name, memory: memoryManager.memoryForPID(pid))
-            }.sorted { $0.memory > $1.memory }
+    private var effectiveSort: SortOrder { availableSorts.contains(sortOrder) ? sortOrder : .name }
 
-            let nameMatches = q.isEmpty || app.name.localizedCaseInsensitiveContains(q)
-            let childMatches = !q.isEmpty && kids.contains { $0.name.localizedCaseInsensitiveContains(q) }
-            guard nameMatches || childMatches else { continue }
-            apps.append(AppEntry(app: app, memory: useMemory ? memoryManager.memoryForPID(app.pid) : 0, children: kids))
+    /// Apps matching the search (by name or by one of their processes), in display order.
+    private var visibleApps: [AppInfo] {
+        let reading = processMonitor.reading
+        let apps = processManager.runningApps.filter { app in
+            matches(app.name) || helpers(of: app).contains { matches($0.name) }
         }
-        if useMemory { apps.sort { $0.memory > $1.memory } }
-
-        var orphans: [ProcEntry] = []
-        if useMemory {
-            orphans = memoryManager.processMemoryUsage.compactMap { pid, mem in
-                guard pid > 0, pid != ownPID, !claimed.contains(pid), mem > 20 * 1_048_576,
-                      !(memoryManager.processIsSystem[pid] ?? false),
-                      let name = memoryManager.processNames[pid], !name.isEmpty,
-                      q.isEmpty || name.localizedCaseInsensitiveContains(q)
-                else { return nil }
-                return ProcEntry(pid: pid, name: name, memory: mem)
-            }.sorted { $0.memory > $1.memory }
+        let sorted: [AppInfo]
+        switch effectiveSort {
+        case .name:
+            sorted = apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        case .memory:
+            sorted = Self.descending(apps) { Double(reading.table.memory(ofApp: $0.pid)) }
+        case .cpu:
+            sorted = Self.descending(apps) { reading.cpu[$0.pid] ?? 0 }
         }
-        return (apps, orphans)
+        return list.stabilize(sorted, key: "\(effectiveSort)|\(query)")
+    }
+
+    private static func descending(_ apps: [AppInfo], by value: (AppInfo) -> Double) -> [AppInfo] {
+        let values = Dictionary(apps.map { ($0.id, value($0)) }, uniquingKeysWith: { a, _ in a })
+        return apps.sorted { a, b in
+            let va = values[a.id] ?? 0, vb = values[b.id] ?? 0
+            return va == vb ? a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending : va > vb
+        }
+    }
+
+    /// User processes above 20 MB that belong to no app.
+    private var backgroundProcesses: [ProcSnapshot] {
+        guard settings.memoryPressureMonitoringEnabled else { return [] }
+        let table = processMonitor.reading.table
+        let ownPID = getpid()
+        let found = table.byPID.values.filter { proc in
+            guard table.owner[proc.pid] == nil, proc.pid != ownPID, !proc.isSystem, !proc.name.isEmpty else { return false }
+            return proc.memory > 20 * 1_048_576 && matches(proc.name)
+        }
+        return found.sorted { a, b in a.memory == b.memory ? a.pid < b.pid : a.memory > b.memory }
     }
 
     private var appListView: some View {
-        let entries = buildEntries()
-        let searching = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
-        return ScrollView {
-            LazyVStack(spacing: 1) {
-                ForEach(entries.apps) { entry in
-                    let expanded = expandedApps.contains(entry.id) || (searching && entry.children.contains {
-                        $0.name.localizedCaseInsensitiveContains(searchText)
-                    })
-                    appRow(entry, expanded: expanded)
-                    if expanded {
-                        ForEach(entry.children) { child in
-                            ProcessRowView(name: child.name, memory: child.memory, pid: child.pid, indent: true)
-                        }
+        let apps = visibleApps
+        let background = backgroundProcesses
+        list.ids = apps.map(\.id)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 1) {
+                    ForEach(apps) { appSection($0) }
+
+                    if !background.isEmpty {
+                        SectionLabel(text: L.backgroundProcesses)
+                        ForEach(background, id: \.pid) { processRow($0, indent: false) }
+                    }
+
+                    if apps.isEmpty && background.isEmpty {
+                        emptyState(searching: !query.isEmpty)
                     }
                 }
-
-                if !entries.orphans.isEmpty {
-                    SectionLabel(text: L.backgroundProcesses)
-                    ForEach(entries.orphans) { proc in
-                        ProcessRowView(name: proc.name, memory: proc.memory, pid: proc.pid, indent: false)
-                    }
-                }
-
-                if entries.apps.isEmpty && entries.orphans.isEmpty {
-                    emptyState(searching: searching)
-                }
+                .padding(.horizontal, AppConstants.listPaddingH)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, AppConstants.listPaddingH)
-            .padding(.vertical, 6)
+            .onChange(of: list.highlighted) { id in
+                if let id { proxy.scrollTo(id) }
+            }
         }
         .frame(maxHeight: .infinity)
+        .onHover { list.isPointerInside = $0 }
     }
 
-    private func appRow(_ entry: AppEntry, expanded: Bool) -> some View {
-        let app = entry.app
-        return AppRowView(
+    @ViewBuilder
+    private func appSection(_ app: AppInfo) -> some View {
+        let children = helpers(of: app).sorted { a, b in a.memory > b.memory }
+        let foundInside = !query.isEmpty && !matches(app.name)   // listed only because one of its processes matches
+        let expanded = foundInside || expandedApps.contains(app.id)
+        appRow(app, hasChildren: !children.isEmpty, expanded: expanded)
+        if expanded {
+            ForEach(children, id: \.pid) { processRow($0, indent: true) }
+        }
+    }
+
+    private func processRow(_ proc: ProcSnapshot, indent: Bool) -> some View {
+        ProcessRowView(proc: proc, indent: indent) { force in
+            guard force else { return processManager.terminateProcess(proc, force: false) }
+            confirmOutside(title: L.forceKill, message: String(format: L.forceKillMessage, proc.name, proc.pid), button: L.forceKill) {
+                processManager.terminateProcess(proc, force: true)
+            }
+        }
+    }
+
+    private func appRow(_ app: AppInfo, hasChildren: Bool, expanded: Bool) -> some View {
+        AppRowView(
             app: app,
             isIgnored: processManager.ignoredBundleIdentifiers.contains(app.bundleIdentifier),
             isSelected: processManager.selectedAppIds.contains(app.id),
             isQuitting: processManager.isQuitting(app.id),
             isProtected: processManager.isAutoQuitProtected(app.bundleIdentifier),
-            cpuPercent: settings.cpuMonitoringEnabled ? cpuManager.cpuForBundleID(app.bundleIdentifier) : nil,
-            memoryUsage: settings.memoryPressureMonitoringEnabled ? entry.memory : nil,
-            hasChildren: !entry.children.isEmpty,
+            cpuPercent: settings.cpuMonitoringEnabled ? processMonitor.reading.cpu[app.pid] : nil,
+            memoryUsage: settings.memoryPressureMonitoringEnabled ? processMonitor.reading.table.memory(ofApp: app.pid) : nil,
+            hasChildren: hasChildren,
             isExpanded: expanded,
+            isHighlighted: list.highlighted == app.id,
             onToggleExpand: {
                 if expandedApps.contains(app.id) { expandedApps.remove(app.id) } else { expandedApps.insert(app.id) }
             },
             actions: AppRowActions(
-                quit: { force in processManager.quitApp(app, force: force) },
+                quit: { force in
+                    guard force else { return processManager.quitApp(app) }
+                    confirmOutside(title: L.forceQuit, message: String(format: L.forceQuitMessage, app.name), button: L.forceQuit) {
+                        processManager.quitApp(app, force: true)
+                    }
+                },
                 toggleSelect: { processManager.toggleSelection(app.id) },
                 toggleIgnore: { processManager.toggleIgnored(app.bundleIdentifier) },
                 toggleProtect: { processManager.toggleAutoQuitProtection(app.bundleIdentifier) },
@@ -399,6 +453,14 @@ struct PopoverContentView: View {
                 activate: { processManager.activate(app); onDismiss() }
             )
         )
+    }
+
+    /// Closes the popover first: a modal alert over a transient popover would leave it half-dismissed.
+    private func confirmOutside(title: String, message: String, button: String, _ action: @escaping () -> Void) {
+        onDismiss()
+        DispatchQueue.main.async {
+            if Confirm.ask(title: title, message: message, button: button) { action() }
+        }
     }
 
     private func emptyState(searching: Bool) -> some View {
@@ -456,15 +518,15 @@ struct PopoverContentView: View {
                             onDismiss()
                             DispatchQueue.main.async { processManager.minimizeAllApps() }
                         }) {
-                            Label(L.minimizeAll, systemImage: "arrow.down.right.and.arrow.up.left")
+                            Label(L.minimizeAll, systemImage: "eye.slash")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
-                        .tooltip("\(L.minimizeAll)  ⌃⌥⌘M")
+                        .tooltip([L.minimizeAll, HotKeyCenter.shared.display(.minimizeAll)].compactMap { $0 }.joined(separator: "  "))
 
                         Button(action: {
                             onDismiss()
-                            DispatchQueue.main.async { QuitAllCoordinator.requestQuitAll() }
+                            DispatchQueue.main.async { QuitCoordinator.requestQuitAll() }
                         }) {
                             Label("\(L.quitAll) (\(processManager.runningApps.count))", systemImage: "xmark.circle.fill")
                                 .frame(maxWidth: .infinity)
@@ -472,24 +534,31 @@ struct PopoverContentView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.red)
                         .disabled(processManager.runningApps.isEmpty)
-                        .tooltip("\(L.quitAll)  ⌃⌥⌘Q")
+                        .tooltip([L.quitAll, HotKeyCenter.shared.display(.quitAll)].compactMap { $0 }.joined(separator: "  "))
                     }
                     .controlSize(.regular)
                 }
 
-                Button(action: { NSApplication.shared.terminate(nil) }) {
-                    Label(L.quitCloseAll, systemImage: "power")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
+                HStack {
+                    if !processManager.lastClosedPaths.isEmpty {
+                        Button(action: { processManager.reopenLastClosed() }) {
+                            Label("\(L.reopenLast) (\(processManager.lastClosedPaths.count))", systemImage: "arrow.uturn.backward")
+                        }
+                        Spacer()
+                    }
+                    Button(action: { NSApplication.shared.terminate(nil) }) {
+                        Label(L.quitCloseAll, systemImage: "power")
+                    }
+                    .keyboardShortcut("q", modifiers: .command)
                 }
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
                 .buttonStyle(.plain)
-                .keyboardShortcut("q", modifiers: .command)
             }
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, AppConstants.footerPaddingH)
             .padding(.vertical, 10)
         }
-        .background(.ultraThinMaterial)
     }
 
     private func quitSelected() {
@@ -497,19 +566,17 @@ struct PopoverContentView: View {
         onDismiss()
         DispatchQueue.main.async {
             if !settings.requireQuitConfirmation
-                || Confirm.ask(title: L.quitSelectedTitle, message: String(format: L.quitSelectedMessage, count), button: L.quit) {
+                || Confirm.ask(title: L.quitSelectedTitle, message: L.plural(L.quitSelectedMessage, count), button: L.quit) {
                 processManager.quitSelectedApps(force: false)
             }
         }
     }
 
     private func forceQuitSelected() {
-        let count = processManager.selectedAppIds.count
-        onDismiss()
-        DispatchQueue.main.async {
-            if Confirm.ask(title: L.forceQuitSelectedTitle, message: String(format: L.forceQuitSelectedMessage, count), button: L.forceQuit) {
-                processManager.quitSelectedApps(force: true)
-            }
+        confirmOutside(title: L.forceQuitSelectedTitle,
+                       message: L.plural(L.forceQuitSelectedMessage, processManager.selectedAppIds.count),
+                       button: L.forceQuit) {
+            processManager.quitSelectedApps(force: true)
         }
     }
 }

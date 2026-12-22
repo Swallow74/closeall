@@ -8,7 +8,7 @@ CloseAll is a lightweight macOS menu bar app that lets you quit all running appl
 
 1. Download `CloseAll.dmg` from the [latest release](https://github.com/Swallow74/closeall/releases/latest) and drag **CloseAll** to Applications.
 2. Requires macOS 12+ on Apple Silicon. English and Italian, following the system language.
-3. Updates: a banner in the popover offers **Install & Restart** when a new release is out (Settings → About → Check for updates).
+3. Updates: checked once a day; an alert offers **Install and Restart**, *Download Page*, *Later* or *Skip This Version*. Manual check from the right-click menu or Settings → About. Updates install only if signed by the same developer as the running copy.
 
 ## Project Structure
 
@@ -19,27 +19,25 @@ closeall/
 │   ├── AppDelegate.swift           # App delegate, setup StatusBarController
 │   ├── AppSettings.swift           # UserDefaults-backed settings
 │   ├── AppConstants.swift          # All constants: strings, keys, dimensions
-│   ├── MemoryPressureManager.swift # System memory monitoring (host_statistics64)
-│   ├── ThermalStateManager.swift   # Thermal state monitoring (ProcessInfo)
-│   ├── DiskSpaceManager.swift      # Free disk space monitoring
-│   ├── CPUManager.swift            # Global + per-app CPU usage monitoring
-│   ├── GPUManager.swift            # GPU utilization monitoring (IOKit)
-│   ├── GPUIconHelper.swift         # Custom drawn GPU status bar icon
-│   ├── ProcessManager.swift        # Logic: app list, quit, force quit, ignore
-│   ├── KeyboardShortcutManager.swift # Global hotkeys via Carbon RegisterEventHotKey
-│   ├── ProcessScanner.swift        # libproc scan: memory, CPU time, parent PID
+│   ├── HotKeys.swift               # Configurable global shortcuts (model, persistence, registration)
+│   ├── KeyboardShortcutManager.swift # Carbon RegisterEventHotKey wrapper
 │   ├── LoginItemsManager.swift     # Launch at login (SMAppService)
-│   ├── Models/
-│   │   └── AppInfo.swift           # Model for listed apps
+│   ├── Notifier.swift              # User notifications (one place, with cooldown)
+│   ├── ProcessManager.swift        # App list, quit, force quit, reopen, ignore
+│   ├── ProcessScanner.swift        # libproc scan, process → app ownership, per-app memory and CPU
+│   ├── UpdateChecker.swift         # Update check and signed self-update from GitHub Releases
+│   ├── Models/AppInfo.swift
+│   ├── Monitors/
+│   │   ├── SystemMonitor.swift     # Base class: on/off setting, polling, debounced alert level
+│   │   └── CPU / GPU / MemoryPressure / DiskSpace / ThermalState managers
 │   └── Views/
-│       ├── StatusBarController.swift   # NSStatusItem + NSPopover
-│       ├── PopoverContentView.swift    # Main SwiftUI view
-│       ├── SettingsView.swift          # Settings page
-│       ├── Components.swift            # Chips, badges, tooltips, confirm dialogs
-│       └── AppRowView.swift            # App and process rows
-├── Resources/
-│   ├── Info.plist                  # LSUIElement=YES (hides from Dock)
-│   └── it.lproj/                   # Italian localization (English is the source)
+│       ├── StatusBarController.swift   # NSStatusItem, percentages, context menu, popover
+│       ├── PopoverContentView.swift    # Main view
+│       ├── ListController.swift        # Keyboard navigation, stable row order, popover state
+│       ├── AppRowView.swift            # App and process rows
+│       ├── SettingsView.swift, ShortcutRow.swift, Components.swift
+├── Tests/LogicTests.swift          # Unit tests of the pure logic
+├── Resources/                      # Info.plist, icon, Italian strings, plural rules
 ├── project.yml                     # XcodeGen config
 └── SPEC.md                         # Technical specification
 ```
@@ -51,6 +49,8 @@ xcodegen generate --spec project.yml
 xcodebuild -project CloseAll.xcodeproj -scheme CloseAll -destination 'platform=macOS,arch=arm64' build
 ```
 
+Tests: `xcodebuild -project CloseAll.xcodeproj -scheme CloseAllTests -destination 'platform=macOS,arch=arm64' test`
+
 The built app will be automatically copied to `/Applications/CloseAll.app`.
 
 ## Features
@@ -59,24 +59,29 @@ The built app will be automatically copied to `/Applications/CloseAll.app`.
 |---------|-------------|
 | **Quit All** | Closes all running apps at once |
 | **Minimize All** | Hides all apps without closing them |
-| **Keyboard Shortcuts** | `⌃⌥⌘Q` quit all, `⌃⌥⌘M` minimize all — work even with icon hidden |
+| **Reopen** | Brings back the apps closed by the last quit |
+| **Quit All Except Front App** | From the right-click menu |
+| **Keyboard Shortcuts** | `⌃⌥⌘Q` quit all, `⌃⌥⌘M` minimize all, plus one to open CloseAll — all configurable |
+| **Keyboard Navigation** | `↑` `↓` choose, `↩` select, `⌘⌫` quit, `Esc` clear search or close |
+| **Percentages in Menu Bar** | CPU, GPU, RAM and SSD usage next to the icon: any combination, or none |
+| **Sorting** | By memory, CPU or name; rows stay still while the pointer is on the list |
 | **Quit Selected** | Check apps, quit only those |
 | **Force Quit** | Force close stubborn apps |
 | **Ignore Apps** | Keep apps out of the list (Finder always ignored) |
 | **Search** | Find running apps by name |
 | **Hide Menu Icon** | Background-only mode, shortcuts still work |
 | **Launch at Login** | Auto-start with your Mac |
-| **Memory Pressure Monitor** | Real-time free RAM %, colored indicator + banner + critical alert + per-app resident memory shown in app list sorted by usage |
+| **Memory Pressure Monitor** | Real-time free RAM %, colored indicator + banner + critical alert + per-app memory (helpers included, same figure as Activity Monitor) |
 | **CPU Monitor** | Global CPU % + per-app CPU usage shown in app list |
 | **GPU Monitor** | GPU utilization % via IOKit AGXAccelerator, custom status bar icon |
 | **Disk Space Monitor** | Free disk space GB/%, warning when below threshold |
 | **Thermal State Monitor** | Tracks system thermal state (fair/serious/critical) |
 | **Process Groups** | Shows child processes under each app with resident memory, expandable/collapsible |
-| **Orphan Processes** | Lists non-system processes > 100 MB not tied to a visible app |
-| **Auto-Free Memory** | When memory critically low, auto-quits background apps to free RAM |
+| **Orphan Processes** | Lists non-system processes > 20 MB not tied to a visible app |
+| **Auto-Free Memory** | When memory is low, quits the largest background apps, only as many as needed |
 | **System Tray Icon** | Changes icon/color based on most critical system condition, tooltip shows all states |
 | **No Dock Icon** | Runs silently in the menu bar |
-| **Update Notifications** | Checks GitHub for new releases and shows download banner |
+| **Update Notifications** | Daily check, in-app install with signature verification |
 | **Non-blocking quit** | Quits run in parallel without freezing the UI; apps that refuse are listed with a one-click Force Quit |
 | **Row context menu** | Right-click an app: show, hide, reveal in Finder, protect, ignore, quit, force quit |
 | **Localized** | English and Italian, follows the system language |
@@ -91,9 +96,9 @@ The built app will be automatically copied to `/Applications/CloseAll.app`.
 - **Reopen CloseAll** from Spotlight/Finder: opens the popover, even with the menu icon hidden
 - **Hover on an app row**: shows quit and ignore buttons, plus CPU usage if > 5%
 - **Hover on a process row**: shows terminate and force kill buttons with tooltips
-- **Per-app memory**: resident memory shown as `X MB` or `X.X GB` next to each app, apps sorted by memory usage descending
+- **Per-app memory**: memory of the app and its helpers shown as `X MB` or `X.X GB` next to each app
 - **× button**: close the app gently
-- **⚡ button**: force close unresponsive apps
+- **⚡ button**: force close unresponsive apps (asks first)
 - **⌃⌥⌘Q**: quit all apps instantly
 - **⌃⌥⌘M**: minimize all apps instantly
 
@@ -109,9 +114,14 @@ The built app will be automatically copied to `/Applications/CloseAll.app`.
 - **CPU monitoring**: enable/disable CPU monitor (off by default)
 - **Auto-free memory**: auto-quit background apps when memory is low (off by default)
 - **Memory / disk thresholds**: choose when the warnings trigger
+- **Usage % in menu bar**: which percentages to show, one or more
+- **Notifications**: enable/disable all notifications
+- **Check for updates daily**: enable/disable the automatic check
 - **Launch at login**: auto-start with your Mac (macOS 13+: registered via SMAppService)
 
 ## Monitoring Levels
+
+CPU and GPU alerts need about 9 seconds above the level, memory 10: short spikes raise no alarm. The menu bar icon shows the most severe alert.
 
 Thresholds: the memory warning level (10–30%) and the disk warning level (5–100 GB) are configurable in Settings → Monitors. Values below are the defaults.
 

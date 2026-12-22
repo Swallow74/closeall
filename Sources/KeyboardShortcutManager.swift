@@ -14,7 +14,7 @@ final class KeyboardShortcutManager {
 
     private init() {}
 
-    func register(_ name: String, keyCode: UInt32, carbonModifiers: UInt32, action: @escaping () -> Void) {
+    func register(_ name: String, keyCode: UInt32, carbonModifiers: UInt32, action: @escaping () -> Void) -> Bool {
         installHandlerIfNeeded()
         unregister(name)
 
@@ -23,10 +23,11 @@ final class KeyboardShortcutManager {
         var ref: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(signature: signature, id: id)
         let status = RegisterEventHotKey(keyCode, carbonModifiers, hotKeyID, GetApplicationEventTarget(), 0, &ref)
-        guard status == noErr, let ref else { return }
+        guard status == noErr, let ref else { return false }
         hotKeys[id] = ref
         actions[id] = action
         ids[name] = id
+        return true
     }
 
     func unregister(_ name: String) {

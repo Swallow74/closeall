@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import Combine
 
-final class StatusBarController: NSObject {
+@MainActor final class StatusBarController: NSObject {
     private var statusItem: NSStatusItem
     private weak var button: NSStatusBarButton?
     private let contextMenu: NSMenu = NSMenu()
@@ -13,18 +13,9 @@ final class StatusBarController: NSObject {
     private let diskManager = DiskSpaceManager.shared
     private let cpuManager = CPUManager.shared
     private let gpuManager = GPUManager.shared
-    private var monitorCancellables = Set<AnyCancellable>()
+    private var cancellables = Set<AnyCancellable>()
     private let clickMenu = NSMenu()
-
-    private var cycleTimer: Timer?
-    private var cycleIndex: Int = 0
-    private var cycleItems: [AlertItem] = []
-
-    private struct AlertItem {
-        let symbol: String
-        let color: NSColor?
-        var isCustomIcon: Bool { symbol == "_gpu" }
-    }
+    private var shownImage = ""
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -33,7 +24,6 @@ final class StatusBarController: NSObject {
         super.init()
 
         setupStatusBarButton()
-        setupContextMenu()
         setupPopover()
         applyIconVisibility()
 
@@ -51,29 +41,16 @@ final class StatusBarController: NSObject {
             object: popover
         )
 
-        let publishers = [
-            memoryManager.$isWarningActive.eraseToAnyPublisher(),
-            memoryManager.$isCritical.eraseToAnyPublisher(),
-            thermalManager.$isWarningActive.eraseToAnyPublisher(),
-            thermalManager.$isCritical.eraseToAnyPublisher(),
-            diskManager.$isWarningActive.eraseToAnyPublisher(),
-            cpuManager.$isWarningActive.eraseToAnyPublisher(),
-            cpuManager.$isCritical.eraseToAnyPublisher(),
-            gpuManager.$isWarningActive.eraseToAnyPublisher(),
-            gpuManager.$isCritical.eraseToAnyPublisher(),
-        ]
-        Publishers.MergeMany(publishers)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updateButtonImage()
-            }
-            .store(in: &monitorCancellables)
+        Publishers.MergeMany([memoryManager, thermalManager, diskManager, cpuManager, gpuManager].map(\.objectWillChange))
+            .debounce(for: .seconds(0.1), scheduler: RunLoop.main)
+            .sink { [weak self] in self?.updateButton() }
+            .store(in: &cancellables)
     }
 
     private func setupStatusBarButton() {
         guard let btn = statusItem.button else { return }
         button = btn
-        updateButtonImage()
+        updateButton()
 
         clickMenu.delegate = self
         statusItem.menu = clickMenu
@@ -83,169 +60,127 @@ final class StatusBarController: NSObject {
         btn.addGestureRecognizer(rightClick)
     }
 
-    private func updateButtonImage() {
+    private func updateButton() {
         guard let btn = button else { return }
-        let config = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
-
-        var items: [AlertItem] = []
-
-        if memoryManager.isCritical {
-            items.append(AlertItem(symbol: "exclamationmark.octagon.fill", color: .systemRed))
-        }
-        if thermalManager.isCritical {
-            items.append(AlertItem(symbol: "thermometer.sun.fill", color: .systemRed))
-        }
-        if diskManager.isCritical {
-            items.append(AlertItem(symbol: "externaldrive.badge.exclamationmark", color: .systemRed))
-        }
-        if cpuManager.isCritical {
-            items.append(AlertItem(symbol: "cpu.fill", color: .systemRed))
-        }
-        if gpuManager.isCritical {
-            items.append(AlertItem(symbol: "_gpu", color: .systemRed))
-        }
-        if memoryManager.isWarningActive {
-            items.append(AlertItem(symbol: "exclamationmark.triangle.fill", color: nil))
-        }
-        if cpuManager.isWarningActive {
-            items.append(AlertItem(symbol: "cpu.fill", color: .systemOrange))
-        }
-        if gpuManager.isWarningActive {
-            items.append(AlertItem(symbol: "_gpu", color: .systemOrange))
-        }
-        if thermalManager.isWarningActive {
-            items.append(AlertItem(symbol: "thermometer.sun.fill", color: .systemOrange))
-        }
-        if diskManager.isWarningActive {
-            items.append(AlertItem(symbol: "externaldrive.badge.exclamationmark", color: .systemOrange))
-        }
-
-        cycleTimer?.invalidate()
-        cycleTimer = nil
-
-        if items.isEmpty {
-            setButtonImage(btn, AppConstants.Localizable.statusBarSymbol, config, nil)
-            cycleItems = []
-        } else if items.count == 1 {
-            let item = items[0]
-            setButtonImage(btn, item.symbol, config, item.color)
-            cycleItems = []
-        } else {
-            cycleItems = items
-            cycleIndex = 0
-            applyCycleItem(btn, config)
-            cycleTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                guard let self = self, let btn = self.button else { return }
-                self.cycleIndex = (self.cycleIndex + 1) % self.cycleItems.count
-                self.applyCycleItem(btn, config)
-            }
-        }
-
-        btn.toolTip = buildTooltip()
+        updateImage(btn)
+        btn.toolTip = tooltipText
+        btn.setAccessibilityLabel("\(L.appName), \(tooltipText)")
     }
 
-    private func applyCycleItem(_ btn: NSStatusBarButton, _ config: NSImage.SymbolConfiguration) {
-        guard !cycleItems.isEmpty else { return }
-        let item = cycleItems[cycleIndex % cycleItems.count]
-        setButtonImage(btn, item.symbol, config, item.color)
-    }
+    /// Icon of the most severe alert (the tooltip lists the others), followed by the chosen percentages.
+    private func updateImage(_ btn: NSStatusBarButton) {
+        let sources: [(level: Level, symbol: String)] = [
+            (memoryManager.level, "exclamationmark.triangle.fill"),
+            (thermalManager.level, "thermometer.sun.fill"),
+            (diskManager.level, "externaldrive.badge.exclamationmark"),
+            (cpuManager.level, "cpu.fill"),
+            (gpuManager.level, "_gpu"),
+        ]
+        let worst = sources.map(\.level).max() ?? .normal
+        let symbol = worst == .normal ? L.statusBarSymbol : sources.first { $0.level == worst }!.symbol
+        let tint: NSColor? = worst == .critical ? .systemRed : worst == .warning ? .systemOrange : nil
+        let metrics = shownMetrics
 
-    private func setButtonImage(_ btn: NSStatusBarButton, _ symbol: String, _ config: NSImage.SymbolConfiguration,
-                                _ tint: NSColor?) {
+        let key = "\(symbol)-\(worst.rawValue)-\(metrics)"
+        guard key != shownImage else { return }
+        shownImage = key
+
+        var icon: NSImage?
         if symbol == "_gpu" {
-            btn.image = GPUIconHelper.icon(tint: tint)
-            btn.contentTintColor = nil
+            icon = GPUIconHelper.icon(tint: tint)
         } else {
-            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!
-                .withSymbolConfiguration(config)!
-            image.isTemplate = tint == nil
-            btn.image = image
-            btn.contentTintColor = tint
+            var config = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+            if let tint { config = config.applying(.init(paletteColors: [tint])) }
+            icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+            icon?.isTemplate = tint == nil
+        }
+        btn.image = icon.map { metrics.isEmpty ? $0 : Self.compose(icon: $0, metrics: metrics) }
+    }
+
+    private var shownMetrics: [(label: String, value: Int)] {
+        MenuBarMetric.allCases.filter(AppSettings.shared.isShownInMenuBar).map { metric in
+            let used: Double
+            switch metric {
+            case .cpu: used = cpuManager.globalCPUPercent
+            case .gpu: used = gpuManager.gpuUtilizationPercent
+            case .memory: used = (1 - memoryManager.freeMemoryPercentage) * 100
+            case .disk: used = (1 - diskManager.freePercentage) * 100
+            }
+            return (metric.label, Int(used.rounded()))
         }
     }
 
-    private func buildTooltip() -> String {
+    /// Smallest readable layout: tiny label over the number, no "%" sign, fixed columns so the menu bar doesn't jitter.
+    private static func compose(icon: NSImage, metrics: [(label: String, value: Int)]) -> NSImage {
+        let column: CGFloat = 17, height: CGFloat = 20, gap: CGFloat = 3
+        let size = NSSize(width: icon.size.width + gap + column * CGFloat(metrics.count), height: height)
+        // Drawn on demand: labelColor follows the menu bar appearance when the image is not a template.
+        let image = NSImage(size: size, flipped: false) { _ in
+            icon.draw(in: NSRect(x: 0, y: (height - icon.size.height) / 2, width: icon.size.width, height: icon.size.height))
+            func draw(_ text: String, _ font: NSFont, centerX: CGFloat, y: CGFloat) {
+                let s = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+                s.draw(at: NSPoint(x: centerX - s.size().width / 2, y: y))
+            }
+            for (i, metric) in metrics.enumerated() {
+                let x = icon.size.width + gap + column * (CGFloat(i) + 0.5)
+                draw(metric.label, .systemFont(ofSize: 6.5, weight: .semibold), centerX: x, y: 11)
+                draw("\(metric.value)", .monospacedDigitSystemFont(ofSize: metric.value > 99 ? 8.5 : 10.5, weight: .semibold), centerX: x, y: 0)
+            }
+            return true
+        }
+        image.isTemplate = icon.isTemplate
+        return image
+    }
+
+    private var tooltipText: String {
+        let s = AppSettings.shared
         var lines: [String] = []
-
-        let memPct = memoryManager.freeMemoryPercentage * 100
-        if memoryManager.isWarningActive {
-            lines.append(String(format: AppConstants.Localizable.memoryPressureBad, memPct))
-        } else {
-            lines.append(String(format: AppConstants.Localizable.memoryPressureGood, memPct))
+        func add(_ monitor: SystemMonitor, _ good: String, _ bad: String, _ value: CVarArg) {
+            lines.append(String(format: monitor.isWarningActive ? bad : good, value))
         }
-
-        if AppSettings.shared.diskSpaceMonitoringEnabled && diskManager.totalGB > 0 {
-            let diskPct = diskManager.freePercentage * 100
-            if diskManager.isWarningActive {
-                lines.append(String(format: AppConstants.Localizable.diskPressureBad, diskPct))
-            } else {
-                lines.append(String(format: AppConstants.Localizable.diskPressureGood, diskPct))
-            }
+        if s.memoryPressureMonitoringEnabled {
+            add(memoryManager, L.memoryPressureGood, L.memoryPressureBad, memoryManager.freeMemoryPercentage * 100)
         }
-
-        if AppSettings.shared.thermalStateMonitoringEnabled {
-            if thermalManager.isWarningActive {
-                lines.append(String(format: AppConstants.Localizable.thermalBad, thermalManager.localizedState))
-            } else {
-                lines.append(String(format: AppConstants.Localizable.thermalGood, thermalManager.localizedState))
-            }
+        if s.diskSpaceMonitoringEnabled && diskManager.totalGB > 0 {
+            add(diskManager, L.diskPressureGood, L.diskPressureBad, diskManager.freePercentage * 100)
         }
-
-        if AppSettings.shared.cpuMonitoringEnabled {
-            if cpuManager.isWarningActive {
-                lines.append(String(format: AppConstants.Localizable.cpuPressureBad, cpuManager.globalCPUPercent))
-            } else {
-                lines.append(String(format: AppConstants.Localizable.cpuPressureGood, cpuManager.globalCPUPercent))
-            }
+        if s.thermalStateMonitoringEnabled {
+            add(thermalManager, L.thermalGood, L.thermalBad, thermalManager.localizedState)
         }
-
-        if AppSettings.shared.gpuMonitoringEnabled {
-            if gpuManager.isWarningActive {
-                lines.append(String(format: AppConstants.Localizable.gpuPressureBad, gpuManager.gpuUtilizationPercent))
-            } else {
-                lines.append(String(format: AppConstants.Localizable.gpuPressureGood, gpuManager.gpuUtilizationPercent))
-            }
-        }
-
-        return lines.joined(separator: "\n")
+        if s.cpuMonitoringEnabled { add(cpuManager, L.cpuPressureGood, L.cpuPressureBad, cpuManager.globalCPUPercent) }
+        if s.gpuMonitoringEnabled { add(gpuManager, L.gpuPressureGood, L.gpuPressureBad, gpuManager.gpuUtilizationPercent) }
+        return lines.isEmpty ? L.appName : lines.joined(separator: "\n")
     }
 
-    private func setupContextMenu() {
-        let minimizeItem = NSMenuItem(
-            title: AppConstants.Localizable.minimizeAll,
-            action: #selector(minimizeAllAction),
-            keyEquivalent: ""
-        )
-        minimizeItem.image = NSImage(systemSymbolName: "arrow.down.square", accessibilityDescription: nil)
-        minimizeItem.image?.isTemplate = true
-
-        let quitAllItem = NSMenuItem(
-            title: AppConstants.Localizable.quitAll,
-            action: #selector(quitAllAction),
-            keyEquivalent: ""
-        )
-        quitAllItem.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: nil)
-        quitAllItem.image?.isTemplate = true
-
-        let settingsItem = NSMenuItem(
-            title: AppConstants.Localizable.settings,
-            action: #selector(openSettingsAction),
-            keyEquivalent: ""
-        )
-        settingsItem.image = NSImage(systemSymbolName: "gear", accessibilityDescription: nil)
-        settingsItem.image?.isTemplate = true
-
-        contextMenu.addItem(minimizeItem)
-        contextMenu.addItem(quitAllItem)
+    /// Rebuilt at every opening: titles and items depend on the running apps.
+    private func buildContextMenu() {
+        contextMenu.removeAllItems()
+        func add(_ title: String, _ symbol: String, _ action: Selector, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: enabled ? action : nil, keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            contextMenu.addItem(item)
+        }
+        let hasApps = !processManager.runningApps.isEmpty
+        add(L.openCloseAll, "macwindow", #selector(openAction))
         contextMenu.addItem(.separator())
-        contextMenu.addItem(settingsItem)
-        let quitSelf = NSMenuItem(title: AppConstants.Localizable.quitCloseAll, action: #selector(quitAppAction), keyEquivalent: "")
-        quitSelf.target = self
-        contextMenu.addItem(quitSelf)
+        add(L.minimizeAll, "eye.slash", #selector(minimizeAllAction), enabled: hasApps)
+        add(L.quitAll, "xmark.circle.fill", #selector(quitAllAction), enabled: hasApps)
+        add(L.quitAllExceptFront, "xmark.circle", #selector(quitAllExceptFrontAction), enabled: frontApp != nil && processManager.runningApps.count > 1)
+        if !processManager.lastClosedPaths.isEmpty {
+            add("\(L.reopenLast) (\(processManager.lastClosedPaths.count))", "arrow.uturn.backward", #selector(reopenAction))
+        }
+        contextMenu.addItem(.separator())
+        add(L.settings, "gearshape", #selector(openSettingsAction))
+        let updater = UpdateChecker.shared
+        add(updater.available.map { String(format: L.updateTo, $0.version) } ?? L.checkForUpdates,
+            "arrow.down.circle", #selector(updateAction), enabled: !updater.installing && !updater.checking)
+        add(L.quitCloseAll, "power", #selector(quitAppAction))
+    }
 
-        minimizeItem.target = self
-        quitAllItem.target = self
-        settingsItem.target = self
+    private var frontApp: AppInfo? {
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return processManager.runningApps.first { $0.pid == pid }
     }
 
     private func setupPopover() {
@@ -258,14 +193,17 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func popoverDidClose() {
+        PopoverState.shared.didClose()
         statusItem.menu = clickMenu
-        MemoryPressureManager.shared.setDetailedScan(false)
+        ProcessMonitor.shared.setActive(false)
         applyIconVisibility()
     }
 
     @objc private func handleRightClick() {
         closePopover()
         guard let btn = button else { return }
+        processManager.refreshRunningApps()
+        buildContextMenu()
         contextMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height), in: btn)
     }
 
@@ -274,7 +212,27 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func quitAllAction() {
-        DispatchQueue.main.async { QuitAllCoordinator.requestQuitAll() }
+        DispatchQueue.main.async { QuitCoordinator.requestQuitAll() }
+    }
+
+    @objc private func quitAllExceptFrontAction() {
+        guard let app = frontApp else { return }
+        DispatchQueue.main.async { QuitCoordinator.requestQuitAll(except: app) }
+    }
+
+    @objc private func reopenAction() {
+        processManager.reopenLastClosed()
+    }
+
+    @objc private func updateAction() {
+        Task {
+            let updater = UpdateChecker.shared
+            if updater.available != nil { await updater.offer() } else { await updater.check(.menu) }
+        }
+    }
+
+    @objc private func openAction() {
+        DispatchQueue.main.async { self.showPopover() }
     }
 
     @objc private func quitAppAction() {
@@ -290,16 +248,19 @@ final class StatusBarController: NSObject {
         showPopover()
     }
 
+    func togglePopover() {
+        if popover.isShown { closePopover() } else { showPopover() }
+    }
+
     private func showPopover(settings: Bool = false) {
         guard let btn = button else { return }
         if popover.isShown { return }
         if btn.isHidden { btn.isHidden = false }
         statusItem.menu = nil
-        MemoryPressureManager.shared.setDetailedScan(true)
-        NotificationCenter.default.post(name: .popoverWillShow, object: nil, userInfo: ["settings": settings])
+        ProcessMonitor.shared.setActive(true)
+        PopoverState.shared.willOpen(settings: settings)
         popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
-        UpdateChecker.shared.checkForUpdates()
 
         if let mainScreen = NSScreen.main,
            let popoverWin = popover.contentViewController?.view.window {
@@ -320,17 +281,13 @@ final class StatusBarController: NSObject {
         statusItem.menu = clickMenu
     }
 
-    func updateVisibility() {
-        applyIconVisibility()
-    }
-
     private func applyIconVisibility() {
         button?.isHidden = AppSettings.shared.hideMenuBarIcon && !popover.isShown
     }
 
     @objc private func handleSettingsChanged() {
         applyIconVisibility()
-        updateButtonImage()
+        updateButton()
     }
 }
 

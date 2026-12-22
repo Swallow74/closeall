@@ -44,13 +44,19 @@ struct SettingsView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     card(title: L.settingsGeneral, icon: "gearshape") {
-                        toggle(L.keyboardShortcuts, hint: "⌃⌥⌘Q  ·  ⌃⌥⌘M", isOn: $settings.keyboardShortcutsEnabled)
                         toggle(L.requireConfirmation, isOn: $settings.requireQuitConfirmation)
                         toggle(L.hideIcon, hint: L.hideIconHint, isOn: $settings.hideMenuBarIcon)
                         toggle(L.launchAtLogin, isOn: Binding(
                             get: { launchAtLogin },
                             set: { launchAtLogin = LoginItemsManager.setRegistered($0) }
                         ))
+                    }
+
+                    card(title: L.settingsShortcuts, icon: "keyboard") {
+                        toggle(L.keyboardShortcuts, isOn: $settings.keyboardShortcutsEnabled)
+                        if settings.keyboardShortcutsEnabled {
+                            ForEach(HotKeyAction.allCases) { ShortcutRow(action: $0) }
+                        }
                     }
 
                     card(title: L.settingsMonitors, icon: "chart.bar") {
@@ -73,6 +79,22 @@ struct SettingsView: View {
                             }
                         }
                         toggle(L.thermalMonitoring, isOn: $settings.thermalStateMonitoringEnabled)
+                        Divider()
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(L.menuBarMetrics)
+                            HStack(spacing: 6) {
+                                ForEach(MenuBarMetric.allCases) { metric in
+                                    Toggle(metric.label, isOn: Binding(
+                                        get: { settings.isShownInMenuBar(metric) },
+                                        set: { settings.setShownInMenuBar(metric, $0) }
+                                    ))
+                                    .toggleStyle(.button)
+                                    .controlSize(.small)
+                                }
+                            }
+                            Text(L.menuBarMetricsHint).font(.system(size: 10)).foregroundColor(.secondary)
+                        }
+                        toggle(L.notifications, hint: L.notificationsHint, isOn: $settings.notificationsEnabled)
                     }
 
                     card(title: L.settingsAutoFree, icon: "sparkles") {
@@ -96,25 +118,22 @@ struct SettingsView: View {
                         HStack {
                             Text("CloseAll \(version)")
                             Spacer()
-                            Button(L.checkForUpdates) { updateChecker.checkForUpdates(manual: true) }
+                            Button(L.checkForUpdates) { Task { await updateChecker.check(.settings) } }
                                 .controlSize(.small)
                                 .disabled(updateChecker.checking)
                         }
+                        toggle(L.autoUpdate, isOn: $settings.autoUpdateEnabled)
                         if updateChecker.checking {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
                                 Text(L.checking).foregroundColor(.secondary)
                             }
-                        } else if updateChecker.updateAvailable {
+                        } else if let release = updateChecker.available {
                             HStack {
-                                Text(String(format: L.updateAvailable, updateChecker.latestVersion)).foregroundColor(.accentColor)
+                                Text(String(format: L.updateAvailable, release.version)).foregroundColor(.accentColor)
                                 Spacer()
-                                Button(updateChecker.installing ? L.installing : (updateChecker.canInstall ? L.installAndRestart : L.download)) {
-                                    if updateChecker.canInstall {
-                                        updateChecker.install()
-                                    } else if let url = URL(string: updateChecker.downloadURL) {
-                                        NSWorkspace.shared.open(url)
-                                    }
+                                Button(updateChecker.installLabel) {
+                                    updateChecker.installOrOpen()
                                 }
                                 .controlSize(.small)
                                 .disabled(updateChecker.installing)
@@ -168,11 +187,7 @@ struct SettingsView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture { isOn.wrappedValue.toggle() }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(label)
-        .accessibilityValue(isOn.wrappedValue ? "1" : "0")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { isOn.wrappedValue.toggle() }
+        .accessibilityRepresentation { Toggle(label, isOn: isOn) }
     }
 
     private func pickerRow<P: View>(_ label: String, @ViewBuilder picker: () -> P) -> some View {
